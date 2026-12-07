@@ -47,10 +47,23 @@ class Trader:
     # ---------- persistencia ----------
     def save(self):
         with self.lock:
+            blob = None
+            for _ in range(5):
+                try:
+                    blob = json.dumps(self.state)
+                    break
+                except RuntimeError:           # otro hilo (monitor/escaner) cambio un dict durante la serializacion: reintenta
+                    time.sleep(0.05)
+                except Exception as e:  # noqa
+                    log.warning("No se pudo serializar el estado: %s", e)
+                    return
+            if blob is None:
+                log.warning("No se pudo guardar el estado (cambios concurrentes); se reintenta en el proximo guardado")
+                return
             try:
                 tmp = config.STATE_FILE + ".tmp"
                 with open(tmp, "w") as f:
-                    json.dump(self.state, f)
+                    f.write(blob)
                 os.replace(tmp, config.STATE_FILE)
             except Exception as e:  # noqa
                 log.warning("No se pudo guardar el estado: %s", e)
@@ -97,7 +110,9 @@ class Trader:
     def _tags(self, symbol, sg):
         """Contexto de la señal al abrir. Sirve para que learn.py pruebe hipotesis; no se usa para decidir."""
         d = sg["dir"]
+        reg = sg.get("btc_reg")                       # +1 / -1 / None: regimen de BTC al cerrar la vela de la señal
         return dict(strength=round(float(sg.get("brk", 0.0)), 3),
+                    btc_with=None if reg is None else int(reg == d),
                     risk_pct=round(abs(sg["entry"] - sg["sl"]) / sg["entry"] * 100, 3),
                     cost_r=round(cost_r(sg["entry"], sg["sl"], config.FEE_PCT, config.SLIP_PCT), 3),
                     n_open=len(self.state["trades"]),
@@ -114,6 +129,8 @@ class Trader:
             same = sum(1 for x in self.state["trades"].values() if x["dir"] == sg["dir"])
             if same >= config.MAX_SAME_DIR:
                 return f"ya hay {same} posiciones abiertas en ese sentido (máx. {config.MAX_SAME_DIR})"
+        if config.BTC_FILTER and sg.get("btc_reg") not in (None, sg["dir"]):      # sin dato de BTC no se bloquea
+            return f"contra el régimen de BTC ({'alcista' if sg['btc_reg'] == 1 else 'bajista'})"
         return None
 
     # ---------- apertura ----------
@@ -145,7 +162,7 @@ class Trader:
             return False, f"el precio ya se alejó de la entrada ({_px(px_now)} vs {_px(sg['entry'])})"
         if (long and px_now <= sg["sl"]) or ((not long) and px_now >= sg["sl"]):
             return False, "el precio ya está más allá del stop"
-        qty = risk_usdt / risk_unit
+        qty = risk_usdt / abs(px_now - sg["sl"])          # el riesgo en USDT es el fijado aunque el precio se haya movido (<= MAX_SLIPPAGE_R)
         max_qty = (avail * config.LEVERAGE * 0.9) / px_now
         capped = qty > max_qty
         qty = bx.fmt_qty(symbol, min(qty, max_qty))
@@ -303,7 +320,9 @@ class Trader:
             tg.send(f"⚠️ <b>{sym}</b>: no se pudo mover el stop a {_px(new_p)} ({html.escape(str(e))}). "
                     f"Se mantiene el anterior {_px(t['sl_live'])}.")
             return
-        bx.cancel(sym, t["ids"].get("sl"))                                                      # ...y luego se cancela el viejo
+        old_id = t["ids"].get("sl")
+        if not bx.cancel(sym, old_id):                                                          # ...y luego se cancela el viejo
+            t.setdefault("stale", []).append(old_id)                                            # si falla, se limpia al cerrar
         t["ids"]["sl"] = new_id
         t["sl_live"] = new_p
         with self.lock:
@@ -355,7 +374,9 @@ class Trader:
                     exit_px, how = self.bx.price(sym), "cierre manual/otro (precio aproximado)"
                 except BingXError:
                     exit_px, how = t["stop"], "cierre manual/otro (se usa el stop; precio no disponible)"
-            self.bx.cancel_all(sym)
+            for oid in [t["ids"].get("sl")] + list(t.get("stale", [])):
+                if oid:
+                    self.bx.cancel(sym, oid)
             self._close(sym, t, exit_px, how)
 
     # ---------- cierre, estadisticas y registro del error ----------

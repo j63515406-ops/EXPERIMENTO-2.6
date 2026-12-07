@@ -215,7 +215,7 @@ def from_state(path):
     for x in cl:
         tfms = TF_MS.get(x["tf"], 14400e3)
         rows.append(dict(tf=x["tf"], variant="papel" if x.get("paper") else "real", min_score=0, symbol=x["symbol"], dir=x["dir"],
-                         score=0, bar_time=int(x.get("t_sig") or (x["closed"] * 1000 - (x["bars"] + 1) * tfms)), R_bruto=x["r_gross"], R_neto=x["r_net"],
+                         score=float((x.get("tags") or {}).get("strength") or 0), bar_time=int(x.get("t_sig") or (x["closed"] * 1000 - (x["bars"] + 1) * tfms)), R_bruto=x["r_gross"], R_neto=x["r_net"],
                          velas=x["bars"], resultado="cierre"))
     return pd.DataFrame(rows)
 

@@ -35,6 +35,9 @@ from analiza_csv import TF_MS, stats
 
 MS_DAY = 86_400_000
 MIN_GROUP = 30
+HYP_BLOCK_DAYS = 28   # bloque para las hipotesis DIRECCIONALES (LONG/SHORT, BTC): dependen del drift del mercado, que dura semanas
+MIN_BLOCKS = 6        # con menos bloques el error agrupado no es fiable: la hipotesis se pospone
+DIRECTIONAL = {"dir", "btc_with"}   # el resto compara grupos con el mismo mercado: bloque de 7 dias (calibrado por simulacion)
 
 # Hipotesis FIJADAS de antemano. No se añaden mas al ver resultados (cada una extra sube la probabilidad de falsos hallazgos).
 HYP = [
@@ -43,8 +46,9 @@ HYP = [
     dict(key="risk_pct", col="risk_pct", name="stop ancho (riesgo % >= mediana)", mode="median"),
     dict(key="cost_r", col="cost_r", name="coste alto en R (>= mediana)", mode="median"),
     dict(key="n_open", col="n_open", name="muchas abiertas al entrar (>= mediana)", mode="median"),
-    dict(key="same_dir", col="same_dir", name="3+ abiertas ya en el mismo sentido", mode="thr", thr=3),
+    dict(key="same_dir", col="same_dir", name="muchas abiertas ya en el mismo sentido (>= mediana)", mode="median"),
     dict(key="sym_losses", col="sym_losses", name="moneda con 2+ pérdidas seguidas", mode="thr", thr=2),
+    dict(key="btc_with", col="btc_with", name="a favor del régimen de BTC (cierre sobre/bajo su EMA200)", mode="bin"),
 ]
 
 
@@ -57,7 +61,9 @@ def knob(key, a_is_worse, med):
     if key == "cost_r":
         return f"MAX_COST_R={med:.2f}" if a_is_worse else None
     if key == "same_dir":
-        return "MAX_SAME_DIR=3" if a_is_worse else None
+        return f"MAX_SAME_DIR={max(1, int(round(med)))}" if a_is_worse else None
+    if key == "btc_with":
+        return None if a_is_worse else "BTC_FILTER=true"          # a = a favor del régimen de BTC
     if key == "sym_losses":
         return "COOLDOWN_LOSSES=2" if a_is_worse else None
     return None
@@ -75,13 +81,82 @@ def frame(closed):
                          mfe_r=x.get("mfe_r"), mae_r=x.get("mae_r"), slip_r=x.get("slip_r"),
                          strength=tg.get("strength"), risk_pct=tg.get("risk_pct"), cost_r=tg.get("cost_r"),
                          n_open=tg.get("n_open"), same_dir=tg.get("same_dir"), sym_losses=tg.get("sym_losses"),
+                         btc_with=tg.get("btc_with"),
                          opp_r=opp.get("r")))
     df = pd.DataFrame(rows)
     return df.sort_values("closed").reset_index(drop=True) if len(df) else df
 
 
-def _p(z):
-    return math.erfc(abs(z) / math.sqrt(2)) if z == z else 1.0
+def _betacf(a, b, x):
+    """Fraccion continua de la beta incompleta (Numerical Recipes, Lentz)."""
+    fp, eps = 1e-300, 3e-14
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > fp else fp)
+    h = d
+    for m in range(1, 300):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > fp else fp)
+        c = 1.0 + aa / c
+        c = c if abs(c) > fp else fp
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > fp else fp)
+        c = 1.0 + aa / c
+        c = c if abs(c) > fp else fp
+        de = d * c
+        h *= de
+        if abs(de - 1.0) < eps:
+            break
+    return h
+
+
+def _betai(a, b, x):
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def t_p2(t, df):
+    """p-valor bilateral de una t de Student con `df` grados de libertad (sin scipy: no hace falta instalar nada)."""
+    if t != t or df < 1:
+        return 1.0
+    return _betai(df / 2.0, 0.5, df / (df + t * t))
+
+
+def diff_test(A, B, block_days=7):
+    """Diferencia de R neto medio A - B con error agrupado CONJUNTO por bloques de tiempo.
+
+    El test anterior sumaba los errores de A y B como si fueran independientes. No lo son: las operaciones de los dos grupos de un
+    mismo periodo comparten mercado (y en LONG frente a SHORT el efecto es el CONTRARIO: si el mercado cae, los largos pierden y los
+    cortos ganan), asi que el error de la diferencia estaba subestimado. En una simulacion sin ventaja alguna y con semanas independientes daba
+    falsos positivos de ~15 % al 5 % y de ~6 % al umbral de Holm (deberia ser 5 % y 0.7 %). Aqui el error sale de la suma por bloque de ambos grupos,
+    con correccion de pocos bloques (G/(G-1)) y t de Student con G-1 grados de libertad."""
+    nA, nB = len(A), len(B)
+    if nA < 2 or nB < 2:
+        return None
+
+    def per_block(D, m, n):
+        blk = (D["bar_time"].to_numpy() // (block_days * MS_DAY)).astype(np.int64)
+        return pd.Series(((D["R_neto"] - m) / n).to_numpy()).groupby(blk).sum()
+
+    mA, mB = float(A["R_neto"].mean()), float(B["R_neto"].mean())
+    u = per_block(A, mA, nA).sub(per_block(B, mB, nB), fill_value=0.0)
+    G = len(u)
+    out = dict(G=G, diff=mA - mB, se=float("nan"), t=float("nan"), p=1.0, ok=G >= MIN_BLOCKS)
+    if G >= MIN_BLOCKS:
+        se = math.sqrt(G / (G - 1.0) * float((u ** 2).sum()))
+        if se > 0:
+            out.update(se=se, t=out["diff"] / se, p=t_p2(out["diff"] / se, G - 1))
+    return out
 
 
 def _holm(ps, alpha=0.05):
@@ -124,15 +199,20 @@ def test_hypotheses(df):
             A, B = df[a], df[b]
             if len(A) >= MIN_GROUP and len(B) >= MIN_GROUP:
                 sa, sb = stats(A), stats(B)
-                se = math.sqrt(sa["se"] ** 2 + sb["se"] ** 2)
-                diff = sa["avg"] - sb["avg"]
-                z = diff / se if se and se > 0 else float("nan")
+                bd = HYP_BLOCK_DAYS if h["key"] in DIRECTIONAL else 7
+                dt = diff_test(A, B, bd)
+                if dt is None or not dt["ok"]:
+                    row["why"] = f"solo {dt['G'] if dt else 0} bloques de {bd} días (hacen falta {MIN_BLOCKS})"
+                    out.append(row)
+                    ps.append(1.0)
+                    continue
+                diff, z, se = dt["diff"], dt["t"], dt["se"]
                 signs = []
                 for early in (True, False):
                     pa, pb = ((A[A["bar_time"] < mid], B[B["bar_time"] < mid]) if early
                               else (A[A["bar_time"] >= mid], B[B["bar_time"] >= mid]))
                     signs.append(np.sign(pa["R_neto"].mean() - pb["R_neto"].mean()) if len(pa) >= 10 and len(pb) >= 10 else 0)
-                row.update(ok=True, sa=sa, sb=sb, diff=diff, z=z, p=_p(z), se=se,
+                row.update(ok=True, sa=sa, sb=sb, diff=diff, z=z, p=dt["p"], se=se, G=dt["G"],
                            consistent=signs[0] != 0 and signs[0] == signs[1] == np.sign(diff))
         out.append(row)
         ps.append(row["p"])
@@ -162,13 +242,22 @@ def lessons(closed, min_n=30):
         run = run + 1 if x <= 0 else 0
         best = max(best, run)
     last, prev = r[-20:], r[:-20]
+    wk = (df["bar_time"].to_numpy() // (7 * MS_DAY)).astype(np.int64)
+    G = len(set(wk))
+    G_last = len(set(wk[np.argsort(df["closed"].to_numpy())[-20:]]))
     L.append(f"LECCIONES · {n} operaciones ({'real' if not df['paper'].all() else 'papel'}) · R neto medio {s['avg']:+.3f} · "
-             f"t {s['t']:+.2f} (error agrupado por semana) · win {s['win']:.0f}% · PF {s['pf']:.2f}")
+             f"t {s['t']:+.2f} (error agrupado por semana, {G} semanas con operaciones) · win {s['win']:.0f}% · PF {s['pf']:.2f}")
     L.append(f"Últimas 20: {last.mean():+.2f}R/op" + (f" · anteriores: {prev.mean():+.2f}R/op" if len(prev) else "") +
              f" · peor racha: {best} pérdidas seguidas · peor caída: {dd:.1f}R")
+    if G_last <= 4 and len(prev):
+        L.append(f"Ojo: esas 20 vienen de solo {G_last} semana(s) de mercado, es decir, de una o dos rachas del mercado y no de 20 pruebas "
+                 f"independientes. No es evidencia de que el bot haya mejorado (ni de que haya empeorado).")
     if s["se"] == s["se"] and s["se"] > 0:
         L.append(f"Potencia: con este error solo se distingue de 0 una ventaja >= {2 * s['se']:.2f}R por operación; "
                  f"{'hoy NO se puede afirmar ventaja ni su ausencia con confianza' if abs(s['t']) < 2 else 'el signo ya es distinguible'}.")
+        need = {d: G * (s["se"] / (d / 2.0)) ** 2 for d in (0.09, 0.05)}     # el error baja con 1/raiz(semanas)
+        L.append(f"Tiempo: para confirmar una ventaja de +0.09R (t >= 2) harían falta ~{need[0.09]:.0f} semanas de papel en total "
+                 f"(llevas {G}); para +0.05R, ~{need[0.05]:.0f}. El papel sirve sobre todo para REFUTAR pronto, no para confirmar pronto.")
 
     # 2) anatomia de las salidas
     m = df.dropna(subset=["mfe_r"])
@@ -187,12 +276,13 @@ def lessons(closed, min_n=30):
     # 3) hipotesis fijas con Holm
     res = test_hypotheses(df)
     L.append("")
-    L.append(f"Hipótesis fijas (Holm sobre {len(HYP)}; hallazgo = pasa Holm + mismo signo en las dos mitades + >= {MIN_GROUP} por grupo):")
+    L.append(f"Hipótesis fijas (Holm sobre {len(HYP)}; error conjunto por bloques (7 días; 28 en LONG/SHORT y BTC), mínimo {MIN_BLOCKS} bloques; "
+             f"hallazgo = pasa Holm + mismo signo en las dos mitades + >= {MIN_GROUP} por grupo):")
     found = []
     for x in res:
         h = x["h"]
         if not x["ok"]:
-            L.append(f"  · {h['name']}: sin datos suficientes todavía")
+            L.append(f"  · {h['name']}: " + (x["why"] if x.get("why") else "sin datos suficientes todavía"))
             continue
         sa, sb = x["sa"], x["sb"]
         if x["holm"] and x["consistent"]:
@@ -201,11 +291,11 @@ def lessons(closed, min_n=30):
         elif x["holm"]:
             tag = "pasa Holm pero cambia de signo entre mitades → no vale"
         elif x["p"] < 0.05:
-            tag = "p < 0.05 sin corregir: con 7 pruebas es lo esperable por azar → ruido"
+            tag = f"p < 0.05 sin corregir: con {len(HYP)} pruebas es lo esperable por azar → ruido"
         else:
             tag = "ruido"
         L.append(f"  · {h['name']}: n={sa['n']} R={sa['avg']:+.2f} | resto n={sb['n']} R={sb['avg']:+.2f} · "
-                 f"Δ={x['diff']:+.2f} p={x['p']:.2f} → {tag}")
+                 f"Δ={x['diff']:+.2f} p={x['p']:.3f} ({x['G']} bloques) → {tag}")
     if found:
         L.append("")
         for x in found:
@@ -216,6 +306,9 @@ def lessons(closed, min_n=30):
             L.append(f"CANDIDATA: rinde peor {peor} en «{h['name']}». "
                      + (f"Si decides adoptarla: {k} (solo real). " if k else "El bot no tiene filtro para esto; solo observar. ")
                      + "Antes debe repetirse con operaciones NUEVAS.")
+    elif not any(x["ok"] for x in res):
+        L.append("Ninguna hipótesis es contrastable todavía (faltan bloques de tiempo o datos): no hay nada que corregir ni que descartar. "
+                 "Lo correcto es no tocar nada y seguir acumulando.")
     else:
         L.append("Ninguna hipótesis supera el filtro: el bot NO ha encontrado nada que corregir con seguridad. "
                  "Lo correcto con estos datos es no tocar nada y seguir acumulando.")

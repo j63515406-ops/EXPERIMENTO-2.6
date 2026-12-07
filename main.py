@@ -91,6 +91,20 @@ def universe():
         return list(out)
 
 
+# ---------------------------------------------------------------- regimen de BTC (solo se ANOTA; filtra solo si BTC_FILTER=true y en real)
+def btc_regime(tf):
+    """+1 si BTC cierra sobre su EMA200 en la temporalidad del bot, -1 si bajo, None si no se pudo calcular."""
+    try:
+        df = to_df(bx.klines("BTC-USDT", tf, 600), tf_ms(tf))
+        if len(df) < 250:
+            return None
+        c = df["close"]
+        return 1 if c.iloc[-1] > c.ewm(span=200, adjust=False).mean().iloc[-1] else -1
+    except Exception as e:  # noqa
+        log.warning("btc_regime %s: %s", tf, e)
+        return None
+
+
 # ---------------------------------------------------------------- analisis
 def analyze(sym, tf):
     try:
@@ -196,6 +210,7 @@ def scan_cycle(tf):
     if errs:
         log.warning("[%s] %d errores de análisis, ej: %s", tf, len(errs), errs[0])
 
+    reg = btc_regime(tf)
     sigs, dropped = [], 0
     for r in results:
         for sg in r["signals"]:
@@ -207,7 +222,7 @@ def scan_cycle(tf):
             if cost_r(sg["entry"], sg["sl"], config.FEE_PCT, config.SLIP_PCT) > config.MAX_COST_R:
                 dropped += 1
                 continue
-            sigs.append((r["symbol"], dict(sg, bar_time=int(r["times"][sg["bar"]]))))
+            sigs.append((r["symbol"], dict(sg, bar_time=int(r["times"][sg["bar"]]), btc_reg=reg)))
     sigs.sort(key=lambda x: x[1]["brk"], reverse=True)       # primero las rupturas mas fuertes
     sent = 0
     for sym, sg in (sigs if config.DRY_RUN else sigs[:config.MAX_SIGNALS_PER_CYCLE]):

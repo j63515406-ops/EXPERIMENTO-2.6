@@ -88,6 +88,7 @@ LEARN_MIN_N = _i("LEARN_MIN_N", 30)                # con menos operaciones cerra
 MIN_STRENGTH = _f("MIN_STRENGTH", 0)         # fuerza minima de la señal (en ATR)
 COOLDOWN_LOSSES = _i("COOLDOWN_LOSSES", 0)   # no re-entrar en una moneda con N perdidas seguidas (ultimos 30 dias)
 MAX_SAME_DIR = _i("MAX_SAME_DIR", 0)         # maximo de posiciones abiertas en el mismo sentido
+BTC_FILTER = _b("BTC_FILTER", False)         # solo real: no operar en contra del regimen de BTC (cierre sobre/bajo su EMA200 en el TF del bot)
 
 STATE_FILE = _s("STATE_FILE", "state.json")
 

@@ -1,5 +1,23 @@
 # Bot de tendencia/momentum 12h para BingX + Telegram + Railway (papel por defecto)
 
+## Versión 5 · qué cambia y qué NO (leer primero)
+**La estrategia, el stop, el trailing y los parámetros NO se tocan.** Con 177 operaciones en papel (R neto −0.076, t −0.53, error de ±0.29 R)
+no hay base para cambiarlos: cualquier ajuste sería ajustar ruido. Lo que sí se corrige es lo que podía engañarte o costarte dinero real:
+
+| Cambio | Por qué |
+|---|---|
+| `learn.py`: error **conjunto** por bloques + t de Student (G−1 gl) | El test anterior sumaba los errores de LONG y SHORT como si fueran independientes, pero comparten mercado (y en sentido contrario). En una simulación **sin ventaja alguna** (semanas independientes) daba falsos positivos del ~15 % al nivel 5 % y ~6 % en el umbral de Holm; ahora ~5 % y <1 %. Si el régimen de mercado persiste varias semanas, LONG/SHORT pasaba de falsos positivos de ~34 % / 17 % a ~14 % / 3 % usando bloques de 28 días, que es lo que se aplica a LONG/SHORT y BTC; se exigen ≥ 6 bloques |
+| `learn.py`: «Últimas 20» avisa si vienen de 1-4 semanas | +1.05 R/op en 20 operaciones de una o dos rachas de mercado no es evidencia de mejora |
+| `learn.py`: línea «Tiempo» | Semanas de papel necesarias para confirmar +0.09 R y +0.05 R con el error actual |
+| `learn.py`: hipótesis «mismo sentido» ahora por mediana | Con ~35 abiertas en papel, «3+ en el mismo sentido» se cumplía siempre y nunca se podía medir |
+| Etiqueta nueva `btc_with` + hipótesis nº 8 | Anota si cada operación fue a favor del régimen de BTC (cierre sobre/bajo su EMA200 en el TF del bot). Solo mide; no filtra en papel. `BTC_FILTER=true` (solo real) se adopta si learn.py lo marca como HALLAZGO |
+| `analiza_csv.py --state` | Ahora usa la fuerza de la señal del papel: la cuenta simulada «elegida por fuerza, como el bot» antes se omitía con datos de papel |
+| `trader.py` real: tamaño con la distancia real al stop | Antes se dimensionaba con el precio de la señal; con deslizamiento el riesgo en USDT superaba el fijado |
+| `trader.py` real: al cerrar cancela **solo** las órdenes de esa operación | `cancel_all(símbolo)` borraba también los stops de otros bots en la misma cuenta. Un stop viejo que BingX no dejó cancelar al mover el trailing se recuerda y se limpia al cerrar |
+| `trader.py`: guardado de estado a prueba de hilos | El aviso de stop (monitor) y el escáner podían tocar el mismo dict durante `json.dump` |
+
+Una cuenta/subcuenta de BingX por bot: las posiciones se agregan por símbolo y sentido, así que dos bots sobre la misma moneda se pisarían.
+
 Versión 4: el mismo motor que el bot de 4h (momentum, stop y trailing por ATR, avisos de cierre, lecciones), **reconfigurado
 con lo que mostró el barrido de temporalidades**. Arranca en papel (`DRY_RUN=true`) y no envía ninguna orden a BingX.
 
@@ -60,11 +78,11 @@ La regla solo sale por stop (trailing). Lo que avisa el bot:
 
 ## Aprendizaje (learn.py)
 El bot **no se reajusta solo**: con unos cientos de operaciones casi toda "lección" es azar (tu screener: mejor t 1.58 frente a ~2.76
-esperable por casualidad). En su lugar: **registra** cada operación con su contexto, **mide** 7 hipótesis fijas con error agrupado por
-semana y corrección de Holm, y solo marca un HALLAZGO si pasa Holm, mantiene el signo en las dos mitades y tiene ≥ 30 por grupo.
+esperable por casualidad). En su lugar: **registra** cada operación con su contexto, **mide** 8 hipótesis fijas con error conjunto agrupado por
+bloques y corrección de Holm, y solo marca un HALLAZGO si pasa Holm, mantiene el signo en las dos mitades y tiene ≥ 30 por grupo.
 Informe por Telegram cada `LEARN_EVERY_HOURS` o a mano: `python learn.py --state state.json`.
-Un hallazgo es una candidata: adóptala con `MIN_STRENGTH` / `COOLDOWN_LOSSES` / `MAX_SAME_DIR` / `SIDE_FILTER` / `MAX_COST_R`
-(solo actúan en REAL; el papel registra todo para seguir midiéndolos) y confírmala con operaciones nuevas.
+Un hallazgo es una candidata: adóptala con `MIN_STRENGTH` / `COOLDOWN_LOSSES` / `MAX_SAME_DIR` / `BTC_FILTER` / `SIDE_FILTER` / `MAX_COST_R`
+(`BTC_FILTER` también; solo actúan en REAL; el papel registra todo para seguir midiéndolos) y confírmala con operaciones nuevas.
 Lo único que se corrige sin mucho riesgo son los **costes reales**: en real se guarda el precio de entrada ejecutado y learn.py avisa si el
 deslizamiento medio supera lo supuesto en `SLIP_PCT`.
 

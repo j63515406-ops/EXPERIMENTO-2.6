@@ -193,11 +193,16 @@ class BingX:
         return (d.get("order", d) if isinstance(d, dict) else d)
 
     def cancel(self, symbol, order_id):
+        """True si se cancelo (o no habia nada que cancelar); False si BingX rechazo la cancelacion."""
+        if not order_id:
+            return True
         try:
             self._req("DELETE", "/openApi/swap/v2/trade/order",
                       {"symbol": symbol, "orderId": order_id}, signed=True)
+            return True
         except BingXError as e:
             log.info("cancel %s %s: %s", symbol, order_id, e)
+            return False
 
     def cancel_all(self, symbol):
         try:
